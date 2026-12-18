@@ -40,7 +40,17 @@ with st.sidebar:
     st.markdown("**Only if your LinkedIn / GitHub text has no link behind it**")
     linkedin_url = st.text_input("LinkedIn URL", placeholder="https://linkedin.com/in/...")
     github_url = st.text_input("GitHub URL", placeholder="https://github.com/...")
-    ai_check = st.checkbox("Extra AI fact-check (slower, +5-10 sec)", value=False)
+    depth_label = st.selectbox(
+        "Match depth",
+        ["Fast (few seconds)", "Balanced (recommended)", "Deep (slowest, best match)"],
+        index=1,
+        help="How hard the AI thinks about matching your resume to the job. "
+             "Deeper = better matching of similar skills, but takes longer.")
+    depth = {"Fast (few seconds)": "low", "Balanced (recommended)": "medium",
+             "Deep (slowest, best match)": "high"}[depth_label]
+    ai_check = st.checkbox("Extra AI fact-check (+5-10 sec)", value=True,
+                           help="A second AI pass that flags anything not supported "
+                                "by your master resume.")
     st.divider()
     st.caption("🔒 Nothing is stored. Your resume text goes to the Gemini API only "
                "when you click the button.")
@@ -95,17 +105,21 @@ if go:
         t0 = time.time()
         try:
             with st.status("Working on it...", expanded=True) as status:
-                st.write("1/3 AI is tailoring your resume to the job (one quick call)...")
-                data = pt.llm_tailor(api_key, model_name, jd_text, resume)
+                st.write("1/3 AI is matching your resume to the job (finding real evidence for "
+                         "each requirement)...")
+                data = pt.llm_tailor(api_key, model_name, jd_text, resume, depth)
+                if pt.LAST_MODEL_USED and pt.LAST_MODEL_USED != model_name:
+                    st.write(f"Note: {model_name} was busy, so {pt.LAST_MODEL_USED} was used.")
 
                 st.write("2/3 Rewriting the PDF in place...")
                 new_pdf, applied, skipped, links_added = pt.apply_edits(
                     pdf_bytes, resume, data["edits"], linkedin_url, github_url)
 
                 st.write("3/3 Checking facts and keywords...")
-                matched, missing = pt.keyword_match(
-                    list(data.get("keywords", [])) + list(data.get("must_have_skills", [])),
-                    resume.full_text)
+                kws = list(data.get("keywords", [])) + list(data.get("must_have_skills", []))
+                matched, missing = pt.keyword_match(kws, resume.full_text)
+                matched_after, _ = pt.keyword_match(kws, pt.pdf_text(new_pdf))
+                total_kw = len(matched) + len(missing)
                 new_numbers, new_terms = pt.fact_check(resume.full_text, applied)
                 unsupported = (pt.ai_fact_check(api_key, model_name, resume.full_text, applied)
                                if ai_check and applied else "off")
@@ -114,6 +128,9 @@ if go:
                     "pdf": new_pdf, "applied": applied, "skipped": skipped,
                     "links_added": links_added, "data": data,
                     "matched": matched, "missing": missing,
+                    "cov_before": round(100 * len(matched) / total_kw) if total_kw else 0,
+                    "cov_after": round(100 * len(matched_after) / total_kw) if total_kw else 0,
+                    "requirements": data.get("requirements", []),
                     "new_numbers": new_numbers, "new_terms": new_terms,
                     "unsupported": unsupported, "seconds": round(time.time() - t0, 1),
                     "previews": pt.render_pages(new_pdf),
@@ -155,17 +172,28 @@ if result:
                 st.markdown(f"➡️ {a['new']}")
 
     with tab3:
-        total = len(result["matched"]) + len(result["missing"])
-        score = round(100 * len(result["matched"]) / total) if total else 0
+        reqs = result.get("requirements", [])
+        label = {"exact": "✅ Already in your resume", "equivalent": "🔁 Same skill, now in the job's words",
+                 "unverified": "❓ Could not verify", "none": "⚠️ Not in your resume"}
+        must = [r for r in reqs if r["priority"] == "must"]
+        covered = lambda rs: sum(r["match"] in ("exact", "equivalent") for r in rs)
         m1, m2, m3 = st.columns(3)
-        m1.metric("Keyword match", f"{score}%")
-        m2.metric("Found in your resume", len(result["matched"]))
-        m3.metric("Not in your resume", len(result["missing"]))
-        st.markdown("**✅ Already in your resume:** " + (", ".join(result["matched"]) or "—"))
-        st.markdown("**⚠️ Asked by the job, NOT in your resume:** " +
+        m1.metric("Keyword coverage", f"{result['cov_before']}% → {result['cov_after']}%",
+                  help="Share of the job's keywords found in your resume, before and after tailoring.")
+        m2.metric("Must-haves covered", f"{covered(must)}/{len(must)}")
+        m3.metric("Requirements covered", f"{covered(reqs)}/{len(reqs)}")
+        if reqs:
+            st.dataframe(
+                [{"Requirement": r["requirement"],
+                  "Priority": "Must-have" if r["priority"] == "must" else "Nice to have",
+                  "Status": label[r["match"]], "Your resume says": r["evidence"]} for r in reqs],
+                width="stretch", hide_index=True)
+        st.markdown("**⚠️ Job keywords still not in your resume:** " +
                     (", ".join(result["missing"]) or "—"))
         st.info("Missing items were deliberately NOT added. Use them to judge the fit "
-                "or to decide what to learn next.")
+                "or to decide what to learn next. 'Same skill, now in the job's words' "
+                "means your resume already showed that work and the wording was matched "
+                "to the job. Check those lines under 'What changed'.")
 
     with tab4:
         st.markdown("**Numbers that are not in your master resume**")

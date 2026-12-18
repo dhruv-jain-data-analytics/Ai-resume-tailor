@@ -856,33 +856,66 @@ def render_pages(pdf_bytes: bytes, dpi: int = 110):
 # ----------------------------------------------------------------------------
 # Gemini (ONE call does job analysis + all rewrites)
 # ----------------------------------------------------------------------------
-def call_gemini(api_key: str, model: str, prompt: str, retries: int = 3) -> str:
-    from google import genai
-    from google.genai import types
+FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash"]
+LAST_MODEL_USED = ""
 
-    client = genai.Client(api_key=api_key)
-    attempts = [dict(thinking=True), dict(thinking=False)]
+
+def _is_temp(msg: str) -> bool:
+    return any(k in msg for k in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
+                                  "overloaded", "high demand"))
+
+
+def _is_missing(msg: str) -> bool:
+    return "404" in msg or "NOT_FOUND" in msg or "no longer available" in msg
+
+
+def _try_model(client, types, model, prompt, retries, level="low"):
+    """('ok', text) or ('skip', error) when this model is busy / retired."""
     last = None
-    for mode in attempts:
+    for thinking in (True, False):
         cfg = dict(temperature=0.2, response_mime_type="application/json")
-        if mode["thinking"]:
-            cfg["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+        if thinking:
+            cfg["thinking_config"] = types.ThinkingConfig(thinking_level=level)
         for i in range(retries):
             try:
                 r = client.models.generate_content(
                     model=model, contents=prompt,
                     config=types.GenerateContentConfig(**cfg))
-                return r.text or ""
+                return "ok", r.text or ""
             except Exception as e:  # noqa: BLE001
                 last = e
                 msg = str(e)
-                if "thinking" in msg.lower():
-                    break                      # retry without thinking config
-                if any(c in msg for c in ("503", "UNAVAILABLE", "429")) and i < retries - 1:
-                    time.sleep(2 * (i + 1))
-                    continue
+                if _is_missing(msg):
+                    return "skip", e
+                if thinking and "thinking" in msg.lower():
+                    break                          # try again without thinking config
+                if _is_temp(msg):
+                    if i < retries - 1:
+                        time.sleep(3 * (i + 1))
+                        continue
+                    return "skip", e
                 raise
-    raise last
+    return "skip", last
+
+
+def call_gemini(api_key: str, model: str, prompt: str, retries: int = 3,
+                level: str = "low") -> str:
+    """Call Gemini. If the chosen model is busy or retired, fall back to the next one."""
+    global LAST_MODEL_USED
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    models = [model] + [m for m in FALLBACK_MODELS if m != model]
+    last = None
+    for m in models:
+        status, res = _try_model(client, types, m, prompt, retries, level)
+        if status == "ok":
+            LAST_MODEL_USED = m
+            return res
+        last = res
+    raise RuntimeError(f"All Gemini models are busy right now. Please try again in a "
+                       f"minute. (last error: {last})")
 
 
 def parse_json(text: str) -> dict:
@@ -907,30 +940,51 @@ def build_prompt(resume: ResumeDoc, jd_text: str) -> str:
             rows.append(f"(context) {t}")
     listing = "\n".join(rows)
     return f"""
-You are an expert resume editor. Tailor the resume to the job description by
-rewriting ONLY the lines marked [EDIT n]. Everything marked (context) is shown
-so you understand the resume; you cannot change it.
+You are a senior recruiter and resume strategist. Goal: make this resume match the
+job description as closely as is HONESTLY possible, without inventing anything.
 
-STRICT RULES
-1. Use ONLY facts that already exist in the resume. Never add a skill, tool,
-   certification, employer, project, number, percentage or achievement that is
-   not already there.
-2. Reword to mirror the job description's language ONLY where the resume
-   already shows that skill/experience. Put the most job-relevant point first
-   and use strong action verbs.
-3. LENGTH: every rewritten line must be at most its "max" characters and ideally
-   90-100% of the original length. Never exceed it. Plain text only: no bullet
-   symbols, no markdown, no line breaks.
-4. skills lines: keep the label before ":" exactly as it is; keep every item,
-   but put the items most relevant to the job first.
-5. summary: rewrite in the same number of sentences, from resume facts only.
-6. Return only the lines you actually changed. Omit lines that are already good.
-7. If the job asks for something the resume does not show, simply ignore it.
+Work in this order. Your JSON must follow the same order.
 
-Return ONLY this JSON:
+STEP 1 - Understand the job: role, must-have skills/tools, nice-to-haves, key
+responsibilities, and the exact words/phrases the job uses.
+
+STEP 2 - Evidence map. For EACH requirement (aim for 12-20, must-haves first), search
+the WHOLE resume (the [EDIT] lines AND the (context) lines) for real evidence:
+  "exact"      - the resume already uses that term.
+  "equivalent" - the resume shows the same skill or the same real activity in other
+                 words (example: resume "checked data for errors" vs job "data
+                 validation"; resume "PivotTables" vs job "pivot tables").
+  "none"       - nothing in the resume shows it.
+Copy the resume's own words as "evidence" (empty when "none").
+
+STEP 3 - Rewrite the [EDIT n] lines:
+  * Wherever STEP 2 found exact/equivalent evidence, phrase the line with the job's
+    own terminology (same tool names, same domain words) so an ATS and a recruiter
+    see the match immediately.
+  * Lead each line with its most job-relevant point; keep the real result/number.
+  * Use the available space: aim for 95-100% of "max" when it lets you include job
+    terms the resume already supports.
+  * skills lines: keep the label before ":" exactly; keep every item; put the items the
+    job asks for first, and use the job's spelling of tool names if the item is the same tool.
+  * summary: speak to this job using only strengths the resume really shows.
+
+HONESTY RULES (never break)
+1. Use ONLY facts in the resume. Never add a skill, tool, certification, employer,
+   project, number, percentage or achievement that is not there.
+2. "Equivalent" wording is allowed only for the SAME real activity. Never stretch
+   (dashboards are not forecasting; a Python mention is not machine learning).
+   If you are not sure, do not use the job's word.
+3. Requirements the resume does not show stay "none". Do not hint at them.
+4. Plain text only per line: no bullet symbols, no markdown, no line breaks.
+5. Every rewritten line must be at most its "max" characters. Never exceed it.
+6. Return only the lines you actually changed.
+
+Return ONLY this JSON (keys in this order):
 {{"role_title": "string", "company": "string",
-  "must_have_skills": ["short names"],
+  "requirements": [{{"requirement": "short name", "priority": "must|nice",
+                     "match": "exact|equivalent|none", "evidence": "resume words or empty"}}],
   "keywords": ["15-25 short ATS keywords from the job description"],
+  "must_have_skills": ["short names"],
   "edits": [{{"id": 12, "text": "rewritten line"}}]}}
 
 JOB DESCRIPTION:
@@ -941,8 +995,36 @@ RESUME:
 """
 
 
-def llm_tailor(api_key: str, model: str, jd_text: str, resume: ResumeDoc) -> dict:
-    data = parse_json(call_gemini(api_key, model, build_prompt(resume, jd_text)))
+_STOP = set("the and for with using that this from into our your are was were has have had "
+            "its their them all any can via per not but out use used also more most over "
+            "under than then such each both across within during while where which who".split())
+
+
+def _tokens(text: str) -> set:
+    return {t for t in re.findall(r"[a-z0-9+#]+", text.lower())
+            if len(t) >= 3 and t not in _STOP}
+
+
+def _evidence_ok(evidence: str, resume_text: str, requirement: str = "",
+                 exact: bool = False) -> bool:
+    """The quoted evidence must really come from the resume (not invented)."""
+    ev = _tokens(evidence)
+    if not ev:
+        return False
+    have = _tokens(resume_text)
+    if len(ev & have) / len(ev) < 0.75:
+        return False
+    if exact:                       # an "exact" match means the term itself is in the resume
+        rq = _tokens(requirement)
+        if rq and len(rq & have) / len(rq) < 0.5:
+            return False
+    return True
+
+
+def llm_tailor(api_key: str, model: str, jd_text: str, resume: ResumeDoc,
+               depth: str = "medium") -> dict:
+    data = parse_json(call_gemini(api_key, model, build_prompt(resume, jd_text),
+                                  level=depth))
     edits = {}
     for e in data.get("edits", []):
         try:
@@ -950,7 +1032,32 @@ def llm_tailor(api_key: str, model: str, jd_text: str, resume: ResumeDoc) -> dic
         except (KeyError, ValueError, TypeError):
             continue
     data["edits"] = edits
+
+    reqs = []
+    for r in data.get("requirements", []) or []:
+        if not isinstance(r, dict) or not str(r.get("requirement", "")).strip():
+            continue
+        match = str(r.get("match", "none")).lower().strip()
+        if match not in ("exact", "equivalent", "none"):
+            match = "none"
+        evidence = str(r.get("evidence", "")).strip()
+        if match != "none" and not _evidence_ok(
+                evidence, resume.full_text, str(r.get("requirement", "")), match == "exact"):
+            match = "unverified"          # the AI claimed a match but could not show it
+        prio = "must" if str(r.get("priority", "")).lower().startswith("must") else "nice"
+        reqs.append({"requirement": str(r["requirement"]).strip(), "priority": prio,
+                     "match": match, "evidence": evidence if match != "none" else ""})
+    data["requirements"] = reqs
+    if not data.get("keywords"):
+        data["keywords"] = [r["requirement"] for r in reqs]
     return data
+
+
+def pdf_text(pdf_bytes: bytes) -> str:
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    text = "\n".join(p.get_text() for p in doc)
+    doc.close()
+    return text
 
 
 # ----------------------------------------------------------------------------
