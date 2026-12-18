@@ -10,6 +10,7 @@ Run:  streamlit run app.py
 
 import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
@@ -18,6 +19,19 @@ import pdf_tailor as pt
 DEFAULT_MODEL = "gemini-3.8-flash"
 
 st.set_page_config(page_title="AI Resume Tailor", page_icon="📄", layout="wide")
+
+
+def _clean_part(text: str, fallback: str) -> str:
+    """'junior data analyst' -> 'JuniorDataAnalyst' (safe to use in a file name)."""
+    words = re.findall(r"[A-Za-z0-9]+", text or "")
+    return "".join(w[:1].upper() + w[1:] for w in words) or fallback
+
+
+def make_filename(company: str, role: str) -> str:
+    """CompanyName_JobRole_Date.pdf  (date = today in India, DD-MM-YYYY)."""
+    ist = timezone(timedelta(hours=5, minutes=30))
+    date = datetime.now(ist).strftime("%d-%m-%Y")   # change the format here if you like
+    return f"{_clean_part(company, 'Company')}_{_clean_part(role, 'Role')}_{date}.pdf"
 
 
 @st.cache_data(show_spinner=False)
@@ -86,7 +100,10 @@ with col_left:
 
 with col_right:
     st.subheader("2 · Job description")
-    jd_text = st.text_area("Paste the full job description", height=330,
+    c1, c2 = st.columns(2)
+    company_in = c1.text_input("Company name", placeholder="e.g. Digiaccel")
+    role_in = c2.text_input("Job role", placeholder="e.g. Data Analyst")
+    jd_text = st.text_area("Paste the full job description", height=270,
                            placeholder="Paste the job posting here...")
 
 go = st.button("✨ Tailor my resume", type="primary", width="stretch")
@@ -126,6 +143,8 @@ if go:
 
                 st.session_state["result"] = {
                     "pdf": new_pdf, "applied": applied, "skipped": skipped,
+                    "filename": make_filename(company_in.strip() or data.get("company", ""),
+                                              role_in.strip() or data.get("role_title", "")),
                     "links_added": links_added, "data": data,
                     "matched": matched, "missing": missing,
                     "cov_before": round(100 * len(matched) / total_kw) if total_kw else 0,
@@ -142,8 +161,7 @@ if go:
 
 result = st.session_state.get("result")
 if result:
-    role = result["data"].get("role_title") or "role"
-    safe = re.sub(r"[^A-Za-z0-9]+", "_", role).strip("_") or "role"
+    filename = result.get("filename", "Resume.pdf")
 
     if not result["applied"]:
         st.warning("No lines needed to change, or the new wording did not fit in the "
@@ -154,8 +172,9 @@ if result:
 
     with tab1:
         st.download_button("⬇️ Download tailored resume (PDF)", data=result["pdf"],
-                           file_name=f"Resume_{safe}.pdf", mime="application/pdf",
+                           file_name=filename, mime="application/pdf",
                            type="primary", width="stretch")
+        st.caption(f"File name: {filename}")
         st.caption(f"{len(result['applied'])} lines tailored in {result['seconds']} sec"
                    + (f" · {len(result['skipped'])} kept as original (new wording did "
                       f"not fit)" if result["skipped"] else ""))
